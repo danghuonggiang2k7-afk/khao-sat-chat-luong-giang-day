@@ -1,5 +1,7 @@
+import base64
 import hashlib
 import hmac
+import html
 import os
 import secrets
 import sqlite3
@@ -11,13 +13,129 @@ import streamlit as st
 
 
 DATABASE_PATH = os.environ.get("SURVEY_DATABASE_PATH", "surveys.db")
+
+# ===== CHỮ HIỂN THỊ TRÊN TRANG SINH VIÊN: chỉ sửa chữ nằm giữa hai dấu " " =====
+TEN_UNG_DUNG = "Góc chia sẻ"
+TIEU_DE_TRANG = "Áp lực học tập của sinh viên"
+LOI_CHAO = (
+    "Chào bạn! Mình đang tìm hiểu việc học đang đè nặng lên sinh viên đến mức nào. "
+    "Câu trả lời thật lòng của bạn rất có giá trị."
+)
+GOI_Y_THEM = "Điều gì khiến bạn áp lực nhất, hoặc điều gì giúp bạn nhẹ nhõm hơn?"
+# ================================================================================
+
 DIEM_LABELS = {
-    1: "1 - Chưa tốt",
-    2: "2 - Cần cải thiện",
-    3: "3 - Đạt yêu cầu",
-    4: "4 - Tốt",
-    5: "5 - Rất tốt",
+    1: "1 - Hoàn toàn không đồng ý",
+    2: "2 - Không đồng ý",
+    3: "3 - Bình thường",
+    4: "4 - Đồng ý",
+    5: "5 - Hoàn toàn đồng ý",
 }
+
+# Hình minh họa trên banner (SVG nhỏ, nhúng thẳng vào code, không cần tải thêm file)
+HINH_MINH_HOA_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 270">
+<circle cx="188" cy="140" r="118" fill="#FFF8EE"/>
+<circle cx="300" cy="62" r="15" fill="#FFD66B"/>
+<circle cx="58" cy="78" r="6" fill="#F27D5B"/>
+<circle cx="84" cy="44" r="4" fill="#8DBB4F"/>
+<rect x="36" y="224" width="292" height="9" rx="4.5" fill="#EBCDB8"/>
+<rect x="78" y="82" width="196" height="128" rx="12" fill="#FFFFFF" stroke="#3D3D3D" stroke-width="4"/>
+<path d="M58 210H294L284 225H68Z" fill="#F27D5B"/>
+<rect x="102" y="106" width="112" height="11" rx="5.5" fill="#DDF1F8"/>
+<circle cx="116" cy="148" r="9" fill="#FFFFFF" stroke="#3D3D3D" stroke-width="3"/>
+<circle cx="148" cy="148" r="9" fill="#FFFFFF" stroke="#3D3D3D" stroke-width="3"/>
+<circle cx="180" cy="148" r="9" fill="#FFFFFF" stroke="#3D3D3D" stroke-width="3"/>
+<circle cx="212" cy="148" r="9" fill="#F27D5B" stroke="#3D3D3D" stroke-width="3"/>
+<circle cx="244" cy="148" r="9" fill="#FFFFFF" stroke="#3D3D3D" stroke-width="3"/>
+<rect x="102" y="176" width="72" height="9" rx="4.5" fill="#EBCDB8"/>
+<path d="M300 224H330L326 192H304Z" fill="#F2B8A2"/>
+<path d="M315 192C302 174 302 154 315 140C328 154 328 174 315 192Z" fill="#8DBB4F"/>
+<path d="M312 196C296 192 288 178 290 166C306 168 316 180 312 196Z" fill="#A8CF6B"/>
+<path d="M318 196C334 192 342 178 340 166C324 168 314 180 318 196Z" fill="#A8CF6B"/>
+</svg>"""
+HINH_MINH_HOA = base64.b64encode(HINH_MINH_HOA_SVG.encode()).decode()
+
+# Giao diện: màu sắc, bo góc, banner. Màu chính/nền khác nằm ở .streamlit/config.toml
+GIAO_DIEN_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap');
+.stApp, .stApp h1, .stApp h2, .stApp h3, .stApp button, .stApp input, .stApp textarea {
+    font-family: 'Be Vietnam Pro', 'Segoe UI', sans-serif;
+}
+[data-testid="stAppDeployButton"] { display: none; }
+.block-container { max-width: 1000px; }
+
+div.stButton > button, div.stDownloadButton > button,
+div.stFormSubmitButton > button {
+    border-radius: 999px;
+    border: 0;
+    background-color: #F27D5B;
+    color: #FFFFFF;
+    font-weight: 700;
+    padding: 0.55rem 1.6rem;
+}
+div.stButton > button:hover, div.stDownloadButton > button:hover,
+div.stFormSubmitButton > button:hover {
+    background-color: #E0653F;
+    color: #FFFFFF;
+}
+div.stButton > button:disabled {
+    background-color: #EBCDB8;
+    color: #FFFFFF;
+    cursor: not-allowed;
+}
+
+.stMarkdown .hero {
+    display: flex;
+    align-items: center;
+    gap: 2rem;
+    background: #DDF1F8;
+    border-radius: 28px;
+    padding: 2rem 2.4rem;
+    margin-bottom: 1.5rem;
+}
+.stMarkdown .hero h1 {
+    font-size: 2.3rem;
+    font-weight: 800;
+    line-height: 1.2;
+    color: #26425A;
+    margin: 0 0 0.7rem 0;
+    padding: 0;
+}
+.stMarkdown .hero p {
+    max-width: 34rem;
+    margin: 0 0 1rem 0;
+    line-height: 1.6;
+}
+.stMarkdown .hero .chips span {
+    display: inline-block;
+    background: #FFFFFF;
+    border-radius: 999px;
+    padding: 0.3rem 0.95rem;
+    margin: 0 0.45rem 0.45rem 0;
+    font-size: 0.9rem;
+    font-weight: 600;
+}
+.stMarkdown .hero img {
+    width: 300px;
+    max-width: 38%;
+    flex-shrink: 0;
+}
+.stMarkdown .cam-on {
+    background: #FBE4E4;
+    border-radius: 28px;
+    padding: 2rem 2.4rem;
+    margin-bottom: 1rem;
+}
+.stMarkdown .cam-on h2 { margin: 0 0 0.5rem 0; padding: 0; }
+.stMarkdown .cam-on p { margin: 0; line-height: 1.6; }
+@media (max-width: 700px) {
+    .stMarkdown .hero { flex-direction: column; padding: 1.5rem; }
+    .stMarkdown .hero h1 { font-size: 1.8rem; }
+    .stMarkdown .hero img { max-width: 75%; }
+}
+</style>
+"""
 
 
 @contextmanager
@@ -213,36 +331,75 @@ def man_hinh_dang_nhap():
             st.error("Mật khẩu chưa đúng. Vui lòng thử lại.")
 
 
+def hien_thi_banner():
+    st.markdown(
+        '<div class="hero"><div>'
+        f"<h1>{html.escape(TIEU_DE_TRANG)}</h1>"
+        f"<p>{html.escape(LOI_CHAO)}</p>"
+        '<div class="chips"><span>Ẩn danh</span><span>Chỉ mất vài phút</span>'
+        "<span>Không cần đăng nhập</span></div></div>"
+        f'<img src="data:image/svg+xml;base64,{HINH_MINH_HOA}" alt="">'
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def lam_lai_khao_sat(ma_khao_sat):
+    for khoa in list(st.session_state):
+        if khoa.startswith((f"diem_{ma_khao_sat}_", f"gop_y_{ma_khao_sat}", f"xong_{ma_khao_sat}")):
+            del st.session_state[khoa]
+
+
 def trang_sinh_vien():
-    st.title("🌟 Khảo sát chất lượng giảng dạy")
-    st.write("Ý kiến của bạn giúp việc dạy và học ngày càng tốt hơn.")
+    hien_thi_banner()
     khao_sat = lay_khao_sat(dang_mo=True)
     if not khao_sat:
-        st.info("Hiện chưa có khảo sát đang mở. Bạn hãy quay lại sau nhé!")
+        st.info("Hiện chưa có khảo sát nào đang mở. Bạn quay lại sau nhé!")
         return
 
     theo_ma = {dong["id"]: dong for dong in khao_sat}
-    ma_khao_sat = st.selectbox(
-        "Chọn khảo sát đang mở",
-        list(theo_ma),
-        format_func=lambda ma: theo_ma[ma]["title"],
-    )
+    if len(theo_ma) > 1:
+        ma_khao_sat = st.selectbox(
+            "Chọn khảo sát đang mở",
+            list(theo_ma),
+            format_func=lambda ma: theo_ma[ma]["title"],
+        )
+    else:
+        ma_khao_sat = next(iter(theo_ma))
     thong_tin = theo_ma[ma_khao_sat]
+    if len(theo_ma) == 1:
+        st.subheader(thong_tin["title"])
     if thong_tin["description"]:
-        st.info(thong_tin["description"])
+        st.write(thong_tin["description"])
+
+    if st.session_state.get(f"xong_{ma_khao_sat}"):
+        st.markdown(
+            '<div class="cam-on"><h2>Cảm ơn bạn đã chia sẻ!</h2>'
+            "<p>Câu trả lời của bạn đã được ghi nhận ẩn danh và sẽ giúp mình hiểu "
+            "rõ hơn việc học của sinh viên.</p></div>",
+            unsafe_allow_html=True,
+        )
+        st.button(
+            "Gửi thêm một phản hồi khác",
+            on_click=lam_lai_khao_sat,
+            args=(ma_khao_sat,),
+        )
+        return
+
     cau_hoi = lay_cau_hoi(ma_khao_sat)
     if not cau_hoi:
         st.warning("Khảo sát này chưa có tiêu chí đánh giá.")
         return
 
-    with st.form(f"gui_khao_sat_{ma_khao_sat}"):
-        st.subheader("Chấm điểm từng tiêu chí")
-        st.caption("1 = Chưa tốt · 3 = Đạt yêu cầu · 5 = Rất tốt")
-        diem_so = {}
-        for cau in cau_hoi:
+    st.caption("Với mỗi câu, chọn mức độ đồng ý: 1 = Hoàn toàn không đồng ý, 5 = Hoàn toàn đồng ý.")
+    tien_do = st.empty()
+    diem_so = {}
+    with st.container(border=True):
+        for so_thu_tu, cau in enumerate(cau_hoi, start=1):
             diem_so[cau["id"]] = st.radio(
-                cau["text"],
+                f"**{so_thu_tu}.** {cau['text']}",
                 list(DIEM_LABELS),
+                index=None,
                 format_func=lambda diem: DIEM_LABELS[diem],
                 horizontal=True,
                 key=f"diem_{ma_khao_sat}_{cau['id']}",
@@ -250,16 +407,25 @@ def trang_sinh_vien():
         gop_y = st.text_area(
             "Góp ý thêm (không bắt buộc)",
             max_chars=2000,
-            placeholder="Bạn có đề xuất nào để cải thiện việc giảng dạy không?",
+            placeholder=GOI_Y_THEM,
+            key=f"gop_y_{ma_khao_sat}",
         )
-        gui = st.form_submit_button("Gửi góp ý ẩn danh 💌")
+
+    tong = len(cau_hoi)
+    da_tra_loi = sum(diem is not None for diem in diem_so.values())
+    tien_do.progress(da_tra_loi / tong, text=f"Đã trả lời {da_tra_loi}/{tong} câu")
+    con_thieu = tong - da_tra_loi
+    gui = st.button("Gửi câu trả lời ẩn danh", disabled=con_thieu > 0)
+    if con_thieu:
+        st.caption(f"Còn {con_thieu} câu chưa chọn mức độ.")
     if gui:
         try:
             luu_phan_hoi(ma_khao_sat, diem_so, gop_y)
         except sqlite3.Error:
             st.error("Chưa gửi được phản hồi do lỗi lưu dữ liệu. Vui lòng thử lại.")
             raise
-        st.success("Cảm ơn bạn! Góp ý đã được ghi nhận ẩn danh. 🎉")
+        st.session_state[f"xong_{ma_khao_sat}"] = True
+        st.rerun()
 
 
 def trang_tao_khao_sat():
@@ -485,37 +651,14 @@ def trang_quan_ly():
 
 def main():
     st.set_page_config(
-        page_title="Khảo sát chất lượng giảng dạy",
-        page_icon="🌈",
+        page_title=f"{TEN_UNG_DUNG} | {TIEU_DE_TRANG}",
+        page_icon="🌿",
         layout="wide",
         initial_sidebar_state="expanded",
     )
-    st.markdown(
-        """
-        <style>
-        .stApp {
-            background: linear-gradient(135deg, #fff8e7 0%, #f0f9ff 55%, #fdf2f8 100%);
-        }
-        h1, h2, h3 { color: #493875; }
-        div.stButton > button, div.stDownloadButton > button,
-        div.stFormSubmitButton > button {
-            border-radius: 14px;
-            border: 0;
-            background-color: #7656c9;
-            color: white;
-            font-weight: 700;
-        }
-        div.stButton > button:hover, div.stDownloadButton > button:hover,
-        div.stFormSubmitButton > button:hover {
-            background-color: #5d3eaa;
-            color: white;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    st.markdown(GIAO_DIEN_CSS, unsafe_allow_html=True)
     khoi_tao_du_lieu()
-    st.sidebar.title("🌈 Khảo sát vui")
+    st.sidebar.title(TEN_UNG_DUNG)
     vai_tro = st.sidebar.radio("Bạn là", ["Sinh viên", "Nhà quản lý"])
     if vai_tro == "Sinh viên":
         trang_sinh_vien()
