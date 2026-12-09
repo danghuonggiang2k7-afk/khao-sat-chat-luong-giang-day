@@ -2,17 +2,13 @@ import base64
 import hashlib
 import hmac
 import html
-import os
 import secrets
-import sqlite3
-from contextlib import contextmanager
 from datetime import datetime
 
+import gspread
+from google.oauth2.service_account import Credentials
 import pandas as pd
 import streamlit as st
-
-
-DATABASE_PATH = os.environ.get("SURVEY_DATABASE_PATH", "surveys.db")
 
 # ===== CHỮ HIỂN THỊ TRÊN TRANG SINH VIÊN: chỉ sửa chữ nằm giữa hai dấu " " =====
 TEN_UNG_DUNG = "Góc chia sẻ"
@@ -30,6 +26,14 @@ DIEM_LABELS = {
     3: "3 - Bình thường",
     4: "4 - Đồng ý",
     5: "5 - Hoàn toàn đồng ý",
+}
+
+TEN_SHEET = {
+    "settings": ["key", "value"],
+    "surveys": ["id", "title", "description", "is_open", "created_at"],
+    "questions": ["id", "survey_id", "text", "position"],
+    "responses": ["id", "survey_id", "comment", "submitted_at"],
+    "ratings": ["response_id", "question_id", "score"],
 }
 
 # Hình minh họa trên banner (SVG nhỏ, nhúng thẳng vào code, không cần tải thêm file)
@@ -55,7 +59,6 @@ HINH_MINH_HOA_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 
 </svg>"""
 HINH_MINH_HOA = base64.b64encode(HINH_MINH_HOA_SVG.encode()).decode()
 
-# Giao diện: màu sắc, bo góc, banner. Màu chính/nền khác nằm ở .streamlit/config.toml
 GIAO_DIEN_CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap');
@@ -138,73 +141,99 @@ div.stButton > button:disabled {
 """
 
 
-@contextmanager
-def ket_noi():
-    connection = sqlite3.connect(DATABASE_PATH, timeout=15)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
+@st.cache_resource
+def lay_client_gspread():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds = Credentials.from_service_account_info(
+        dict(st.secrets["gcp_service_account"]),
+        scopes=scopes,
+    )
+    return gspread.authorize(creds)
+
+
+def lay_worksheet(ten_sheet):
+    client = lay_client_gspread()
+    spreadsheet = client.open_by_key(st.secrets["SPREADSHEET_ID"])
+    headers = TEN_SHEET[ten_sheet]
     try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
+        ws = spreadsheet.worksheet(ten_sheet)
+    except gspread.WorksheetNotFound:
+        ws = spreadsheet.add_worksheet(title=ten_sheet, rows=200, cols=max(10, len(headers)))
+    first_row = ws.row_values(1)
+    if not first_row:
+        ws.append_row(headers, value_input_option="USER_ENTERED")
+    return ws
+
+
+def doc_bang(ten_sheet):
+    ws = lay_worksheet(ten_sheet)
+    values = ws.get_all_values()
+    if len(values) <= 1:
+        return []
+    headers = [h.strip() for h in values[0]]
+    rows = []
+    for raw in values[1:]:
+        if not any(cell.strip() for cell in raw):
+            continue
+        item = {
+            headers[i]: (raw[i] if i < len(raw) else "")
+            for i in range(len(headers))
+        }
+        rows.append(item)
+    return rows
+
+
+def ghi_lai_bang(ten_sheet, danh_sach_dict):
+    ws = lay_worksheet(ten_sheet)
+    headers = TEN_SHEET[ten_sheet]
+    matrix = [headers]
+    for item in danh_sach_dict:
+        matrix.append([item.get(col, "") for col in headers])
+    ws.clear()
+    ws.update(range_name="A1", values=matrix, value_input_option="USER_ENTERED")
 
 
 def khoi_tao_du_lieu():
-    with ket_noi() as connection:
-        connection.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS surveys (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                is_open INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS questions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                survey_id INTEGER NOT NULL REFERENCES surveys(id) ON DELETE CASCADE,
-                text TEXT NOT NULL,
-                position INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS responses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                survey_id INTEGER NOT NULL REFERENCES surveys(id) ON DELETE CASCADE,
-                comment TEXT NOT NULL DEFAULT '',
-                submitted_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS ratings (
-                response_id INTEGER NOT NULL REFERENCES responses(id) ON DELETE CASCADE,
-                question_id INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
-                score INTEGER NOT NULL CHECK (score BETWEEN 1 AND 5),
-                PRIMARY KEY (response_id, question_id)
-            );
-            """
-        )
+    for ten_sheet in TEN_SHEET:
+        lay_worksheet(ten_sheet)
+
+
+def _id_tiep_theo(danh_sach_dict, truong_id="id"):
+    max_id = 0
+    for item in danh_sach_dict:
+        try:
+            val = int(item.get(truong_id, 0))
+            if val > max_id:
+                max_id = val
+        except (ValueError, TypeError):
+            continue
+    return max_id + 1
 
 
 def co_mat_khau():
-    with ket_noi() as connection:
-        return connection.execute(
-            "SELECT value FROM settings WHERE key = 'manager_password_hash'"
-        ).fetchone()
+    rows = doc_bang("settings")
+    for r in rows:
+        if r.get("key") == "manager_password_hash" and r.get("value"):
+            return r
+    return None
 
 
 def luu_mat_khau(mat_khau):
     muoi = secrets.token_bytes(16)
     bam = hashlib.pbkdf2_hmac("sha256", mat_khau.encode(), muoi, 310_000)
-    with ket_noi() as connection:
-        connection.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-            ("manager_password_hash", f"{muoi.hex()}:{bam.hex()}"),
-        )
+    gia_tri = f"{muoi.hex()}:{bam.hex()}"
+    rows = doc_bang("settings")
+    da_co = False
+    for r in rows:
+        if r.get("key") == "manager_password_hash":
+            r["value"] = gia_tri
+            da_co = True
+    if not da_co:
+        rows.append({"key": "manager_password_hash", "value": gia_tri})
+    ghi_lai_bang("settings", rows)
 
 
 def xac_thuc_mat_khau(mat_khau):
@@ -219,19 +248,50 @@ def xac_thuc_mat_khau(mat_khau):
 
 
 def lay_khao_sat(dang_mo=False):
-    query = "SELECT * FROM surveys"
-    if dang_mo:
-        query += " WHERE is_open = 1"
-    with ket_noi() as connection:
-        return connection.execute(query + " ORDER BY id DESC").fetchall()
+    rows = doc_bang("surveys")
+    ket_qua = []
+    for r in rows:
+        try:
+            survey_id = int(r["id"])
+            is_open = int(r.get("is_open", 0))
+        except (ValueError, TypeError):
+            continue
+        if dang_mo and is_open != 1:
+            continue
+        ket_qua.append(
+            {
+                "id": survey_id,
+                "title": r.get("title", ""),
+                "description": r.get("description", ""),
+                "is_open": is_open,
+                "created_at": r.get("created_at", ""),
+            }
+        )
+    ket_qua.sort(key=lambda x: x["id"], reverse=True)
+    return ket_qua
 
 
 def lay_cau_hoi(ma_khao_sat):
-    with ket_noi() as connection:
-        return connection.execute(
-            "SELECT * FROM questions WHERE survey_id = ? ORDER BY position, id",
-            (ma_khao_sat,),
-        ).fetchall()
+    rows = doc_bang("questions")
+    ket_qua = []
+    for r in rows:
+        try:
+            q_id = int(r["id"])
+            s_id = int(r["survey_id"])
+            pos = int(r.get("position", 0))
+        except (ValueError, TypeError):
+            continue
+        if s_id == int(ma_khao_sat):
+            ket_qua.append(
+                {
+                    "id": q_id,
+                    "survey_id": s_id,
+                    "text": r.get("text", ""),
+                    "position": pos,
+                }
+            )
+    ket_qua.sort(key=lambda x: (x["position"], x["id"]))
+    return ket_qua
 
 
 def dinh_dang_thoi_gian(gia_tri):
@@ -243,51 +303,97 @@ def dinh_dang_thoi_gian(gia_tri):
 
 def luu_phan_hoi(ma_khao_sat, diem_so, gop_y):
     thoi_gian = datetime.now().astimezone().isoformat(timespec="seconds")
-    with ket_noi() as connection:
-        cursor = connection.execute(
-            "INSERT INTO responses (survey_id, comment, submitted_at) VALUES (?, ?, ?)",
-            (ma_khao_sat, gop_y.strip(), thoi_gian),
+    responses = doc_bang("responses")
+    new_response_id = _id_tiep_theo(responses, "id")
+    responses.append(
+        {
+            "id": str(new_response_id),
+            "survey_id": str(ma_khao_sat),
+            "comment": gop_y.strip(),
+            "submitted_at": thoi_gian,
+        }
+    )
+    ghi_lai_bang("responses", responses)
+
+    ratings = doc_bang("ratings")
+    for ma_cau_hoi, diem in diem_so.items():
+        ratings.append(
+            {
+                "response_id": str(new_response_id),
+                "question_id": str(ma_cau_hoi),
+                "score": str(diem),
+            }
         )
-        connection.executemany(
-            "INSERT INTO ratings (response_id, question_id, score) VALUES (?, ?, ?)",
-            [
-                (cursor.lastrowid, ma_cau_hoi, diem)
-                for ma_cau_hoi, diem in diem_so.items()
-            ],
-        )
+    ghi_lai_bang("ratings", ratings)
 
 
 def lay_ket_qua(ma_khao_sat):
-    with ket_noi() as connection:
-        cau_hoi = connection.execute(
-            """
-            SELECT q.id, q.text, AVG(r.score) AS diem_trung_binh,
-                   COUNT(r.score) AS so_luot
-            FROM questions q
-            LEFT JOIN ratings r ON r.question_id = q.id
-            WHERE q.survey_id = ?
-            GROUP BY q.id, q.text, q.position
-            ORDER BY q.position, q.id
-            """,
-            (ma_khao_sat,),
-        ).fetchall()
-        phan_hoi = connection.execute(
-            """
-            SELECT id, comment, submitted_at
-            FROM responses WHERE survey_id = ? ORDER BY id DESC
-            """,
-            (ma_khao_sat,),
-        ).fetchall()
-        diem = connection.execute(
-            """
-            SELECT q.text AS tieu_chi, r.score, r.response_id
-            FROM ratings r
-            JOIN questions q ON q.id = r.question_id
-            WHERE q.survey_id = ?
-            ORDER BY r.response_id, q.position
-            """,
-            (ma_khao_sat,),
-        ).fetchall()
+    ma_ks_str = str(ma_khao_sat)
+    ds_cau_hoi = lay_cau_hoi(ma_khao_sat)
+    q_map = {str(c["id"]): c for c in ds_cau_hoi}
+
+    all_responses = [
+        r for r in doc_bang("responses") if str(r.get("survey_id")) == ma_ks_str
+    ]
+    phan_hoi = []
+    for r in all_responses:
+        try:
+            r_id = int(r["id"])
+        except (ValueError, TypeError):
+            continue
+        phan_hoi.append(
+            {
+                "id": r_id,
+                "comment": r.get("comment", ""),
+                "submitted_at": r.get("submitted_at", ""),
+            }
+        )
+    phan_hoi.sort(key=lambda x: x["id"], reverse=True)
+    valid_response_ids = {str(p["id"]) for p in phan_hoi}
+
+    all_ratings = [
+        rt
+        for rt in doc_bang("ratings")
+        if str(rt.get("question_id")) in q_map
+        and str(rt.get("response_id")) in valid_response_ids
+    ]
+
+    diem_theo_cau = {str(c["id"]): [] for c in ds_cau_hoi}
+    diem = []
+    for rt in all_ratings:
+        q_id_str = str(rt["question_id"])
+        try:
+            score_val = int(rt["score"])
+            resp_id_val = int(rt["response_id"])
+        except (ValueError, TypeError):
+            continue
+        diem_theo_cau[q_id_str].append(score_val)
+        diem.append(
+            {
+                "tieu_chi": q_map[q_id_str]["text"],
+                "score": score_val,
+                "response_id": resp_id_val,
+                "_pos": q_map[q_id_str]["position"],
+            }
+        )
+
+    diem.sort(key=lambda x: (x["response_id"], x["_pos"]))
+    for d in diem:
+        d.pop("_pos", None)
+
+    cau_hoi = []
+    for c in ds_cau_hoi:
+        scores = diem_theo_cau[str(c["id"])]
+        avg_val = (sum(scores) / len(scores)) if scores else None
+        cau_hoi.append(
+            {
+                "id": c["id"],
+                "text": c["text"],
+                "diem_trung_binh": avg_val,
+                "so_luot": len(scores),
+            }
+        )
+
     return cau_hoi, phan_hoi, diem
 
 
@@ -346,7 +452,9 @@ def hien_thi_banner():
 
 def lam_lai_khao_sat(ma_khao_sat):
     for khoa in list(st.session_state):
-        if khoa.startswith((f"diem_{ma_khao_sat}_", f"gop_y_{ma_khao_sat}", f"xong_{ma_khao_sat}")):
+        if khoa.startswith(
+            (f"diem_{ma_khao_sat}_", f"gop_y_{ma_khao_sat}", f"xong_{ma_khao_sat}")
+        ):
             del st.session_state[khoa]
 
 
@@ -391,7 +499,9 @@ def trang_sinh_vien():
         st.warning("Khảo sát này chưa có tiêu chí đánh giá.")
         return
 
-    st.caption("Với mỗi câu, chọn mức độ đồng ý: 1 = Hoàn toàn không đồng ý, 5 = Hoàn toàn đồng ý.")
+    st.caption(
+        "Với mỗi câu, chọn mức độ đồng ý: 1 = Hoàn toàn không đồng ý, 5 = Hoàn toàn đồng ý."
+    )
     tien_do = st.empty()
     diem_so = {}
     with st.container(border=True):
@@ -421,7 +531,7 @@ def trang_sinh_vien():
     if gui:
         try:
             luu_phan_hoi(ma_khao_sat, diem_so, gop_y)
-        except sqlite3.Error:
+        except Exception:
             st.error("Chưa gửi được phản hồi do lỗi lưu dữ liệu. Vui lòng thử lại.")
             raise
         st.session_state[f"xong_{ma_khao_sat}"] = True
@@ -457,30 +567,78 @@ def trang_tao_khao_sat():
         st.error("Mỗi tiêu chí không được dài quá 300 ký tự.")
     else:
         try:
-            with ket_noi() as connection:
-                cursor = connection.execute(
-                    """
-                    INSERT INTO surveys (title, description, is_open, created_at)
-                    VALUES (?, ?, 1, ?)
-                    """,
-                    (
-                        ten.strip(),
-                        mo_ta.strip(),
-                        datetime.now().astimezone().isoformat(timespec="seconds"),
-                    ),
+            surveys = doc_bang("surveys")
+            new_survey_id = _id_tiep_theo(surveys, "id")
+            surveys.append(
+                {
+                    "id": str(new_survey_id),
+                    "title": ten.strip(),
+                    "description": mo_ta.strip(),
+                    "is_open": "1",
+                    "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                }
+            )
+            ghi_lai_bang("surveys", surveys)
+
+            questions = doc_bang("questions")
+            next_q_id = _id_tiep_theo(questions, "id")
+            for vi_tri, cau in enumerate(cau_hoi):
+                questions.append(
+                    {
+                        "id": str(next_q_id + vi_tri),
+                        "survey_id": str(new_survey_id),
+                        "text": cau,
+                        "position": str(vi_tri),
+                    }
                 )
-                connection.executemany(
-                    "INSERT INTO questions (survey_id, text, position) VALUES (?, ?, ?)",
-                    [
-                        (cursor.lastrowid, cau, vi_tri)
-                        for vi_tri, cau in enumerate(cau_hoi)
-                    ],
-                )
+            ghi_lai_bang("questions", questions)
+
             st.success("Đã tạo khảo sát và mở nhận phản hồi.")
             st.rerun()
-        except sqlite3.Error:
+        except Exception:
             st.error("Chưa tạo được khảo sát do lỗi lưu dữ liệu.")
             raise
+
+
+def _doi_trang_thai_khao_sat(ma_khao_sat, trang_thai_moi):
+    surveys = doc_bang("surveys")
+    for s in surveys:
+        if str(s.get("id")) == str(ma_khao_sat):
+            s["is_open"] = str(trang_thai_moi)
+    ghi_lai_bang("surveys", surveys)
+
+
+def _xoa_khao_sat(ma_khao_sat):
+    ma_str = str(ma_khao_sat)
+    surveys = [s for s in doc_bang("surveys") if str(s.get("id")) != ma_str]
+    ghi_lai_bang("surveys", surveys)
+
+    questions = doc_bang("questions")
+    q_ids_xoa = {
+        str(q.get("id")) for q in questions if str(q.get("survey_id")) == ma_str
+    }
+    questions_con_lai = [
+        q for q in questions if str(q.get("survey_id")) != ma_str
+    ]
+    ghi_lai_bang("questions", questions_con_lai)
+
+    responses = doc_bang("responses")
+    r_ids_xoa = {
+        str(r.get("id")) for r in responses if str(r.get("survey_id")) == ma_str
+    }
+    responses_con_lai = [
+        r for r in responses if str(r.get("survey_id")) != ma_str
+    ]
+    ghi_lai_bang("responses", responses_con_lai)
+
+    ratings = doc_bang("ratings")
+    ratings_con_lai = [
+        rt
+        for rt in ratings
+        if str(rt.get("question_id")) not in q_ids_xoa
+        and str(rt.get("response_id")) not in r_ids_xoa
+    ]
+    ghi_lai_bang("ratings", ratings_con_lai)
 
 
 def trang_quan_ly_khao_sat():
@@ -501,11 +659,9 @@ def trang_quan_ly_khao_sat():
             with cot_mo:
                 nhan = "Đóng khảo sát" if dong["is_open"] else "Mở khảo sát"
                 if st.button(nhan, key=f"doi_trang_thai_{dong['id']}"):
-                    with ket_noi() as connection:
-                        connection.execute(
-                            "UPDATE surveys SET is_open = ? WHERE id = ?",
-                            (0 if dong["is_open"] else 1, dong["id"]),
-                        )
+                    _doi_trang_thai_khao_sat(
+                        dong["id"], 0 if dong["is_open"] else 1
+                    )
                     st.rerun()
             with cot_xoa:
                 if st.button("Xóa khảo sát", key=f"xoa_{dong['id']}"):
@@ -515,10 +671,7 @@ def trang_quan_ly_khao_sat():
                 cot_dong_y, cot_huy = st.columns(2)
                 with cot_dong_y:
                     if st.button("Xác nhận xóa", key=f"xac_nhan_xoa_{dong['id']}"):
-                        with ket_noi() as connection:
-                            connection.execute(
-                                "DELETE FROM surveys WHERE id = ?", (dong["id"],)
-                            )
+                        _xoa_khao_sat(dong["id"])
                         del st.session_state["ma_xac_nhan_xoa"]
                         st.rerun()
                 with cot_huy:
@@ -593,19 +746,23 @@ def trang_ket_qua():
     if phan_hoi:
         gop_y_theo_ma = {dong["id"]: dong["comment"] for dong in phan_hoi}
         gio_theo_ma = {dong["id"]: dong["submitted_at"] for dong in phan_hoi}
-        du_lieu_csv = pd.DataFrame(
-            [
-                {
-                    "Thời gian gửi": gio_theo_ma[dong["response_id"]],
-                    "Tiêu chí": van_ban_csv_an_toan(dong["tieu_chi"]),
-                    "Điểm": dong["score"],
-                    "Góp ý": van_ban_csv_an_toan(
-                        gop_y_theo_ma[dong["response_id"]]
-                    ),
-                }
-                for dong in diem
-            ]
-        ).to_csv(index=False).encode("utf-8-sig")
+        du_lieu_csv = (
+            pd.DataFrame(
+                [
+                    {
+                        "Thời gian gửi": gio_theo_ma[dong["response_id"]],
+                        "Tiêu chí": van_ban_csv_an_toan(dong["tieu_chi"]),
+                        "Điểm": dong["score"],
+                        "Góp ý": van_ban_csv_an_toan(
+                            gop_y_theo_ma[dong["response_id"]]
+                        ),
+                    }
+                    for dong in diem
+                ]
+            )
+            .to_csv(index=False)
+            .encode("utf-8-sig")
+        )
         st.download_button(
             "⬇️ Tải kết quả CSV",
             data=du_lieu_csv,
@@ -627,10 +784,7 @@ def trang_quan_ly():
     )
     if muc == "Tổng quan":
         khao_sat = lay_khao_sat()
-        with ket_noi() as connection:
-            tong_phan_hoi = connection.execute(
-                "SELECT COUNT(*) FROM responses"
-            ).fetchone()[0]
+        tong_phan_hoi = len(doc_bang("responses"))
         cot_mo, cot_phan_hoi = st.columns(2)
         cot_mo.metric("Khảo sát đang mở", sum(dong["is_open"] for dong in khao_sat))
         cot_phan_hoi.metric("Tổng phản hồi", tong_phan_hoi)
